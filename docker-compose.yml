@@ -1,0 +1,170 @@
+# OpenPBX Stack — PBX + STT + TTS を 1 コマンドで起動
+#
+# 使い方:
+#   ./setup.sh        # 初回のみ: .env 生成 + ディレクトリ作成
+#   docker compose up -d
+#   open http://localhost:3000
+#
+# 構成:
+#   asterisk   — 電話システム本体 (SIP/RTP/IVR)
+#   web        — 管理画面 (Next.js)
+#   whisper    — 文字起こし (faster-whisper, OpenAI 互換 API)
+#   stt-worker — 録音 → whisper → 結果保存のブリッジ
+#   voicebox   — 文章から電話案内音声を作る (任意)
+#   voicevox   — 音声合成エンジン (任意, voicebox が使う)
+
+services:
+  # ---- 電話システム ----
+  asterisk:
+    build:
+      context: ./openpbx/asterisk
+    container_name: openpbx-asterisk
+    restart: unless-stopped
+    ports:
+      - "5060:5060/udp"
+      - "5060:5060/tcp"
+      - "10000-10020:10000-10020/udp"
+      - "8088:8088/tcp"
+      - "8089:8089/tcp"
+      - "127.0.0.1:5038:5038/tcp"
+    volumes:
+      - ./openpbx/asterisk/pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ./openpbx/asterisk/pjsip.d:/etc/asterisk/pjsip.d
+      - ./openpbx/asterisk/dialplan.d:/etc/asterisk/dialplan.d
+      - ./openpbx/asterisk/extensions.conf:/etc/asterisk/extensions.conf:ro
+      - ./openpbx/asterisk/asterisk.conf:/etc/asterisk/asterisk.conf:ro
+      - ./openpbx/asterisk/modules.conf:/etc/asterisk/modules.conf:ro
+      - ./openpbx/asterisk/logger.conf:/etc/asterisk/logger.conf:ro
+      - ./openpbx/asterisk/rtp.conf:/etc/asterisk/rtp.conf:ro
+      - ./openpbx/asterisk/manager.conf:/etc/asterisk/manager.conf.template:ro
+      - ./openpbx/asterisk/cdr.conf:/etc/asterisk/cdr.conf:ro
+      - ./openpbx/asterisk/http.conf:/etc/asterisk/http.conf:ro
+      - ./openpbx/asterisk/certs:/etc/asterisk/certs:ro
+      - ./openpbx/asterisk/notify-event.sh:/usr/local/bin/notify-event.sh:ro
+      - ./openpbx/asterisk/entrypoint.sh:/usr/local/bin/entrypoint.sh:ro
+      - ./openpbx/asterisk/sounds/custom:/var/lib/asterisk/sounds/custom:ro
+      - ./data/recordings:/var/spool/asterisk/monitor
+      - ./data/signals:/signals
+      - ./data/inbox:/inbox
+      - ./data/asterisk-cdr:/var/log/asterisk/cdr-csv
+    environment:
+      INBOX_DIR: /inbox
+      AMI_SECRET: ${AMI_SECRET}
+    command: ["/usr/local/bin/entrypoint.sh"]
+    networks:
+      - openpbx
+
+  # ---- 管理画面 ----
+  web:
+    build:
+      context: ./openpbx/apps/web
+    container_name: openpbx-web
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./data/db:/app/data/db
+      - ./data/inbox:/app/data/inbox:ro
+      - ./data/recordings:/app/data/recordings:ro
+      - ./data/asterisk-cdr:/app/data/asterisk-cdr:ro
+      - ./data/outbox-v1:/app/data/outbox-v1
+      - ./openpbx/asterisk/sounds:/sounds
+      - ./openpbx/asterisk/pjsip.d:/asterisk/pjsip.d
+      - ./openpbx/asterisk/dialplan.d:/asterisk/dialplan.d
+      - ./data/signals:/asterisk/signals
+    environment:
+      NODE_ENV: production
+      DATABASE_PATH: /app/data/db/openpbx.sqlite
+      RECORDINGS_DIR: /app/data/recordings
+      INBOX_DIR: /app/data/inbox
+      PJSIP_OUT_DIR: /asterisk/pjsip.d
+      DIALPLAN_OUT_DIR: /asterisk/dialplan.d
+      ASTERISK_SIGNAL_DIR: /asterisk/signals
+      AMI_HOST: asterisk
+      AMI_PORT: "5038"
+      AMI_USERNAME: ${AMI_USERNAME:-openpbx}
+      AMI_SECRET: ${AMI_SECRET}
+      CDR_CSV_PATH: /app/data/asterisk-cdr/Master.csv
+      SOUNDS_DIR: /sounds
+      NEXT_SERVER_ACTIONS_ENCRYPTION_KEY: ${NEXT_SERVER_ACTIONS_ENCRYPTION_KEY}
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-0}
+      EVENT_INBOX_DIR: /app/data/inbox
+      EVENT_OUTBOX_V1_DIR: /app/data/outbox-v1
+      EVENT_RECORDINGS_DIR: /app/data/recordings
+      OPENPBX_INSTANCE_ID: ${OPENPBX_INSTANCE_ID:-pbx-01}
+      OPENPBX_WORKSPACE_KEY: ${OPENPBX_WORKSPACE_KEY:-default}
+      # VoiceBox 連携 (optional)
+      VOICEBOX_URL: ${VOICEBOX_URL:-http://voicebox:3921}
+      VOICEBOX_TOKEN: ${VOICEBOX_TOKEN:-}
+    depends_on:
+      - asterisk
+    networks:
+      - openpbx
+
+  # ---- 文字起こし (STT) ----
+  whisper:
+    image: fedirz/faster-whisper-server:latest-cpu
+    container_name: openpbx-whisper
+    restart: unless-stopped
+    environment:
+      WHISPER__MODEL: large-v3
+      WHISPER__DEVICE: cpu
+    networks:
+      - openpbx
+
+  stt-worker:
+    build:
+      context: ./stt
+    container_name: openpbx-stt-worker
+    restart: unless-stopped
+    volumes:
+      - ./data/recordings:/recordings:ro
+      - ./data/stt-results:/results
+      - ./data/inbox:/inbox:ro
+    environment:
+      WHISPER_URL: http://whisper:8000
+      RECORDINGS_DIR: /recordings
+      RESULTS_DIR: /results
+      INBOX_DIR: /inbox
+      POLL_INTERVAL_SEC: ${STT_POLL_INTERVAL:-10}
+      WHISPER_LANGUAGE: ${STT_LANGUAGE:-ja}
+    depends_on:
+      - whisper
+    networks:
+      - openpbx
+
+  # ---- 音声作成 (TTS, optional) ----
+  voicebox:
+    build:
+      context: ./voicebox
+    container_name: openpbx-voicebox
+    restart: unless-stopped
+    environment:
+      VOICEBOX_BIND: 0.0.0.0
+      VOICEBOX_PORT: "3921"
+      VOICEBOX_TOKEN: ${VOICEBOX_TOKEN:-}
+      VOICEVOX_URL: http://voicevox:50021
+      VOICEVOX_TIMEOUT_MS: "15000"
+      FFMPEG_BIN: ffmpeg
+      VOICEBOX_TEXT_MAX: "500"
+    depends_on:
+      - voicevox
+    networks:
+      - openpbx
+    profiles:
+      - tts
+
+  voicevox:
+    image: voicevox/voicevox_engine:cpu-latest
+    container_name: openpbx-voicevox
+    restart: unless-stopped
+    networks:
+      - openpbx
+    profiles:
+      - tts
+
+networks:
+  openpbx:
+    driver: bridge
