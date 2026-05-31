@@ -37,10 +37,10 @@ chmod +x setup.sh
 
 ```sh
 # 基本 (PBX + 文字起こし)
-docker compose up -d
+docker compose up -d        # または just up
 
 # 音声作成も使う場合
-docker compose --profile tts up -d
+docker compose --profile tts up -d    # または just up-tts
 ```
 
 初回は Docker イメージのビルドとダウンロードに 5〜15 分かかります。
@@ -145,18 +145,26 @@ COOKIE_SECURE=1
 - **ディスク暗号化**: 保存先ボリュームの暗号化を推奨
 - **アクセス権**: `data/` ディレクトリのアクセス権を運用担当者のみに制限
 - **保持期間**: 保持期間ポリシーを定め、期限切れファイルを定期削除する
-- **`data/inbox` の蓄積**: `data/inbox` は誰も自動削除しないため、放置すると増え続けます。以下のような定期削除を設定してください
+- **`data/inbox` の蓄積**: `data/inbox` は誰も自動削除しないため、放置すると増え続けます。`just prune-phi` で定期削除してください。
 
-#### 保持期間ローテーション例 (90 日)
+#### 保持期間ローテーション (90 日)
+
+`just prune-phi` は **dry-run 既定**で、対象ファイルを一覧表示するだけです (誤削除防止)。内容を確認してから `--force` を付けて実削除します:
 
 ```sh
-# 実行前に対象ファイルを確認してから有効にすること
-find data/recordings data/stt-results data/inbox -type f -mtime +90 -delete
+just prune-phi              # 90 日より古いファイルを一覧 (dry-run)
+just prune-phi 90 --force   # 確認後に実削除
+just prune-phi 30 --force   # 保持 30 日で運用する場合
 ```
 
-cron に登録する場合 (例: 毎日深夜 2 時):
+cron に登録する場合 (例: 毎日深夜 2 時、90 日保持):
 ```
-0 2 * * * cd /opt/openpbx-stack && find data/recordings data/stt-results data/inbox -type f -mtime +90 -delete
+0 2 * * * cd /opt/openpbx-stack && just prune-phi 90 --force
+```
+
+`just` を導入しない場合は同等の `find` でも可 (実行前に対象を確認すること):
+```sh
+find data/recordings data/stt-results data/inbox -type f -mtime +90 -delete
 ```
 
 ## ファイル構成
@@ -164,6 +172,7 @@ cron に登録する場合 (例: 毎日深夜 2 時):
 ```
 openpbx-stack/
 ├ docker-compose.yml    すべてのサービス定義
+├ justfile              タスクランナー (just --list で一覧)
 ├ setup.sh              初回セットアップ (パスワード自動生成)
 ├ .env                  設定ファイル (setup.sh が生成, gitignored)
 ├ openpbx/              PBX + 管理画面
