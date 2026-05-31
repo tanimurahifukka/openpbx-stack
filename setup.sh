@@ -20,8 +20,11 @@ for _cmd in docker git openssl; do
 done
 
 # ---- 1. サブプロジェクトの確認 / clone ----
-# OPENPBX_REF を feat/stt-transcript-viewer に設定するとその機能ブランチを使えます。
-# main にマージされたら main (デフォルト) に戻してください。
+# OPENPBX_REF: openpbx 本体の Git ref (デフォルト main)。
+# 文字起こしの「閲覧 UI」(/transcripts ページ) は OSS の main にはまだ無く、
+# feat/stt-transcript-viewer ブランチでのみ有効。閲覧 UI を使う場合は
+#   OPENPBX_REF=feat/stt-transcript-viewer ./setup.sh
+# のように指定すること。main にマージされたら main (デフォルト) に戻してよい。
 OPENPBX_REF="${OPENPBX_REF:-main}"
 VOICEBOX_REF="${VOICEBOX_REF:-main}"
 

@@ -7,7 +7,7 @@
 - **内線通話**: SIP 電話アプリ (Groundwire 等) から内線発信・着信
 - **IVR 自動応答**: 着信時に音声案内 → 番号分岐 → 転送
 - **通話録音**: 全通話を自動録音、Web 管理画面で再生
-- **文字起こし**: 録音を自動で文字に起こす (faster-whisper, 日本語対応)。結果は管理画面の「文字起こし」ページで閲覧でき、通話履歴 (CDR) から該当録音・文字起こしに辿れます
+- **文字起こし**: 録音を自動で文字に起こす (faster-whisper, 日本語対応)。結果は管理画面の「文字起こし」ページで閲覧でき、通話履歴 (CDR) から該当録音・文字起こしに辿れます（**閲覧 UI** は `OPENPBX_REF=feat/stt-transcript-viewer` を指定した場合のみ表示されます。デフォルトの `main` では STT 結果はファイル出力 (`data/stt-results`) のみで、閲覧ページは現れません。後述「PHI / 患者データの取り扱い」を参照）
 - **音声作成 (任意)**: 文章を入力すると電話案内用の音声ファイルを自動生成
 
 ## セットアップ
@@ -25,12 +25,12 @@ chmod +x setup.sh
 
 | 変数 | デフォルト | 説明 |
 |------|-----------|------|
-| `BIND_ADDR` | `0.0.0.0` | 公開ポートのバインド先 IP。Tailscale のみで使う場合は `tailscale ip -4` の値に設定 |
+| `BIND_ADDR` | (自動設定) | 公開ポートのバインド先 IP。`setup.sh` が **fail-closed** で設定 — Tailscale IP を検出すればその IP、無ければ `127.0.0.1`(ループバックのみ)。LAN/インターネットに公開する場合のみ `0.0.0.0` や LAN IP に変更 |
 | `WHISPER_MODEL` | `large-v3` | Whisper モデル名。サーバーとワーカー両方に適用 |
 | `WHISPER_MEM_LIMIT` | `6g` | whisper コンテナのメモリ上限 |
 | `STT_MAX_RETRIES` | `3` | STT ワーカーの文字起こしリトライ回数 |
 | `COOKIE_SECURE` | `0` | HTTP 運用時は `0`。HTTPS (リバースプロキシ / Tailscale Serve) 使用時は `1` |
-| `OPENPBX_REF` | `main` | openpbx サブプロジェクトの Git ref |
+| `OPENPBX_REF` | `main` | openpbx サブプロジェクトの Git ref。文字起こし**閲覧 UI** を使うには `feat/stt-transcript-viewer` を指定(「PHI / 患者データの取り扱い」参照) |
 | `VOICEBOX_REF` | `main` | voicebox サブプロジェクトの Git ref |
 
 ## 起動
@@ -98,7 +98,9 @@ docker compose --profile tts up -d
 
 ### ネットワーク露出 / Tailscale
 
-公開ポート (SIP: 5060、RTP: 10000-10020、管理画面: 3000、Asterisk HTTP: 8088/8089) はデフォルトで `0.0.0.0` (全インターフェース) にバインドされます。
+公開ポート (SIP: 5060、RTP: 10000-10020、管理画面: 3000、Asterisk HTTP: 8088/8089) のバインド先は `.env` の `BIND_ADDR` で決まります。`setup.sh` は **fail-closed** で初期化します — ホストの Tailscale IP を検出すればその IP、無ければ `127.0.0.1`(ループバックのみ)を設定するため、**初期状態では LAN やインターネットには公開されません**。
+
+LAN 上の SIP 端末などに公開する必要がある場合のみ、`.env` の `BIND_ADDR` を `0.0.0.0`(全インターフェース)または特定の LAN IP に変更してください。
 
 Tailscale 経由でのみアクセスさせたい場合は `.env` の `BIND_ADDR` にホストの Tailscale IP を設定してください:
 
