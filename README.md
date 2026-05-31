@@ -7,7 +7,7 @@
 - **内線通話**: SIP 電話アプリ (Groundwire 等) から内線発信・着信
 - **IVR 自動応答**: 着信時に音声案内 → 番号分岐 → 転送
 - **通話録音**: 全通話を自動録音、Web 管理画面で再生
-- **文字起こし**: 録音を自動で文字に起こす (faster-whisper, 日本語対応)
+- **文字起こし**: 録音を自動で文字に起こす (faster-whisper, 日本語対応)。結果は管理画面の「文字起こし」ページで閲覧でき、通話履歴 (CDR) から該当録音・文字起こしに辿れます
 - **音声作成 (任意)**: 文章を入力すると電話案内用の音声ファイルを自動生成
 
 ## セットアップ
@@ -18,6 +18,20 @@ cd openpbx-stack
 chmod +x setup.sh
 ./setup.sh
 ```
+
+### .env 主要変数
+
+`setup.sh` が `.env` を生成します。必要に応じて以下の変数を編集してください。
+
+| 変数 | デフォルト | 説明 |
+|------|-----------|------|
+| `BIND_ADDR` | `0.0.0.0` | 公開ポートのバインド先 IP。Tailscale のみで使う場合は `tailscale ip -4` の値に設定 |
+| `WHISPER_MODEL` | `large-v3` | Whisper モデル名。サーバーとワーカー両方に適用 |
+| `WHISPER_MEM_LIMIT` | `6g` | whisper コンテナのメモリ上限 |
+| `STT_MAX_RETRIES` | `3` | STT ワーカーの文字起こしリトライ回数 |
+| `COOKIE_SECURE` | `0` | HTTP 運用時は `0`。HTTPS (リバースプロキシ / Tailscale Serve) 使用時は `1` |
+| `OPENPBX_REF` | `main` | openpbx サブプロジェクトの Git ref |
+| `VOICEBOX_REF` | `main` | voicebox サブプロジェクトの Git ref |
 
 ## 起動
 
@@ -35,7 +49,7 @@ docker compose --profile tts up -d
 
 **http://localhost:3000** をブラウザで開いてください。
 
-初回は管理者アカウントの作成ウィザードが表示されます。ユーザー名とパスワードを入力すると、そのまま管理画面に入れます。
+管理者アカウントは `setup.sh` 実行時に自動で作成されます。初期パスワードはセットアップ完了時にターミナルに表示され、`.env` の `BOOTSTRAP_ADMIN_PASSWORD` にも保存されます。初回ログイン後にパスワードを変更してください。
 
 ## 電話アプリの接続
 
@@ -80,6 +94,69 @@ docker compose --profile tts up -d
 - メモリ 8 GB 以上推奨 (whisper large-v3 モデル使用時)
 - GPU なしで動作します (CPU 版を使用)
 
+## セキュリティ / 運用
+
+### ネットワーク露出 / Tailscale
+
+公開ポート (SIP: 5060、RTP: 10000-10020、管理画面: 3000、Asterisk HTTP: 8088/8089) はデフォルトで `0.0.0.0` (全インターフェース) にバインドされます。
+
+Tailscale 経由でのみアクセスさせたい場合は `.env` の `BIND_ADDR` にホストの Tailscale IP を設定してください:
+
+```sh
+# Tailscale IP を確認
+tailscale ip -4
+
+# .env に設定 (例)
+BIND_ADDR=100.x.x.x
+```
+
+これにより SIP 端末・管理画面をクリニック LAN に公開せず tailnet 経由のみに限定できます。  
+**注意**: SIP 端末が tailnet 上にある前提です。LAN 上の SIP 端末を使う場合は該当ポートのみ広げ、ホストの firewall で絞ってください。
+
+AMI (5038) はすでに localhost のみにバインドされています。
+
+### 管理画面の HTTPS
+
+デフォルトは平文 HTTP のため `COOKIE_SECURE=0` です。  
+独自ドメイン + TLS (リバースプロキシ / Tailscale Serve) を使う場合は `.env` で:
+```
+COOKIE_SECURE=1
+```
+
+### 管理者アカウント
+
+`setup.sh` が初期パスワードを自動生成してターミナルに表示します。初回ログイン後に必ずパスワードを変更してください。
+
+### トールフラウド注意
+
+- SIP (5060) を不用意にインターネットに公開しない
+- 内線の `secret` を強固なものに設定する
+- 不要な外線発信を許可しない (ダイヤルプランで発信先を絞る)
+
+### PHI / 患者データの取り扱い
+
+文字起こしページ (`/transcripts`) は admin / supervisor ロールのユーザーのみ閲覧できます。
+この機能は OpenPBX のデータ境界に対する私的運用の意図的逸脱であり、`.env` で `OPENPBX_REF=feat/stt-transcript-viewer` を設定した場合のみ有効になります (OSS の main ブランチには含まれません)。
+
+通話録音 (`data/recordings`)・文字起こし結果 (`data/stt-results`)・STT 受信ボックス (`data/inbox`) には患者の機微情報が含まれる可能性があります。
+
+- **ディスク暗号化**: 保存先ボリュームの暗号化を推奨
+- **アクセス権**: `data/` ディレクトリのアクセス権を運用担当者のみに制限
+- **保持期間**: 保持期間ポリシーを定め、期限切れファイルを定期削除する
+- **`data/inbox` の蓄積**: `data/inbox` は誰も自動削除しないため、放置すると増え続けます。以下のような定期削除を設定してください
+
+#### 保持期間ローテーション例 (90 日)
+
+```sh
+# 実行前に対象ファイルを確認してから有効にすること
+find data/recordings data/stt-results data/inbox -type f -mtime +90 -delete
+```
+
+cron に登録する場合 (例: 毎日深夜 2 時):
+```
+0 2 * * * cd /opt/openpbx-stack && find data/recordings data/stt-results data/inbox -type f -mtime +90 -delete
+```
+
 ## ファイル構成
 
 ```
@@ -109,13 +186,20 @@ STT_LANGUAGE=en    # 英語
 STT_LANGUAGE=zh    # 中国語
 ```
 
-### whisper モデルを軽くする
+### whisper モデルを変える
 
-`docker-compose.yml` の whisper サービスで:
-```yaml
-environment:
-  WHISPER__MODEL: base    # large-v3 → base に変更 (軽量・低精度)
+`.env` の `WHISPER_MODEL` を変更します。この値はサーバーとワーカーの両方に適用されます:
 ```
+WHISPER_MODEL=small    # または base
+```
+
+| モデル | 精度 | 速度 (CPU) | メモリ目安 |
+|--------|------|------------|------------|
+| `large-v3` (デフォルト) | 高精度 | 低速 | 約 6 GB |
+| `small` | 中程度 | 中速 | 約 1 GB |
+| `base` | 低精度 | 高速 | 約 500 MB |
+
+CPU 環境では `large-v3` は処理が重くなります。メモリが少ない場合や速度優先の場合は `small` または `base` を選択してください。メモリ上限は `WHISPER_MEM_LIMIT` で調整できます。
 
 ### 音声作成 (TTS) を後から有効にする
 
