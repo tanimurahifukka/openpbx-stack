@@ -1,0 +1,4 @@
+worker.test.mjs
+package.json
+*.md
+.git
