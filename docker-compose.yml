@@ -21,11 +21,11 @@ services:
     container_name: openpbx-asterisk
     restart: unless-stopped
     ports:
-      - "5060:5060/udp"
-      - "5060:5060/tcp"
-      - "10000-10020:10000-10020/udp"
-      - "8088:8088/tcp"
-      - "8089:8089/tcp"
+      - "${BIND_ADDR:-127.0.0.1}:5060:5060/udp"
+      - "${BIND_ADDR:-127.0.0.1}:5060:5060/tcp"
+      - "${BIND_ADDR:-127.0.0.1}:10000-10020:10000-10020/udp"
+      - "${BIND_ADDR:-127.0.0.1}:8088:8088/tcp"
+      - "${BIND_ADDR:-127.0.0.1}:8089:8089/tcp"
       - "127.0.0.1:5038:5038/tcp"
     volumes:
       - ./openpbx/asterisk/pjsip.conf:/etc/asterisk/pjsip.conf:ro
@@ -51,6 +51,12 @@ services:
       INBOX_DIR: /inbox
       AMI_SECRET: ${AMI_SECRET}
     command: ["/usr/local/bin/entrypoint.sh"]
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' > /dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
     networks:
       - openpbx
 
@@ -61,13 +67,14 @@ services:
     container_name: openpbx-web
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "${BIND_ADDR:-127.0.0.1}:3000:3000"
     volumes:
       - ./data/db:/app/data/db
       - ./data/inbox:/app/data/inbox:ro
       - ./data/recordings:/app/data/recordings:ro
       - ./data/asterisk-cdr:/app/data/asterisk-cdr:ro
       - ./data/outbox-v1:/app/data/outbox-v1
+      - ./data/stt-results:/app/data/stt-results:ro
       - ./openpbx/asterisk/sounds:/sounds
       - ./openpbx/asterisk/pjsip.d:/asterisk/pjsip.d
       - ./openpbx/asterisk/dialplan.d:/asterisk/dialplan.d
@@ -93,13 +100,21 @@ services:
       EVENT_INBOX_DIR: /app/data/inbox
       EVENT_OUTBOX_V1_DIR: /app/data/outbox-v1
       EVENT_RECORDINGS_DIR: /app/data/recordings
+      STT_RESULTS_DIR: /app/data/stt-results
       OPENPBX_INSTANCE_ID: ${OPENPBX_INSTANCE_ID:-pbx-01}
       OPENPBX_WORKSPACE_KEY: ${OPENPBX_WORKSPACE_KEY:-default}
       # VoiceBox 連携 (optional)
       VOICEBOX_URL: ${VOICEBOX_URL:-http://voicebox:3921}
       VOICEBOX_TOKEN: ${VOICEBOX_TOKEN:-}
     depends_on:
-      - asterisk
+      asterisk:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://localhost:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
     networks:
       - openpbx
 
@@ -109,8 +124,9 @@ services:
     container_name: openpbx-whisper
     restart: unless-stopped
     environment:
-      WHISPER__MODEL: large-v3
+      WHISPER__MODEL: ${WHISPER_MODEL:-large-v3}
       WHISPER__DEVICE: cpu
+    mem_limit: ${WHISPER_MEM_LIMIT:-6g}
     networks:
       - openpbx
 
@@ -119,17 +135,18 @@ services:
       context: ./stt
     container_name: openpbx-stt-worker
     restart: unless-stopped
+    init: true
     volumes:
-      - ./data/recordings:/recordings:ro
       - ./data/stt-results:/results
       - ./data/inbox:/inbox:ro
     environment:
       WHISPER_URL: http://whisper:8000
-      RECORDINGS_DIR: /recordings
       RESULTS_DIR: /results
       INBOX_DIR: /inbox
       POLL_INTERVAL_SEC: ${STT_POLL_INTERVAL:-10}
       WHISPER_LANGUAGE: ${STT_LANGUAGE:-ja}
+      WHISPER_MODEL: ${WHISPER_MODEL:-large-v3}
+      MAX_RETRIES: ${STT_MAX_RETRIES:-3}
     depends_on:
       - whisper
     networks:
@@ -151,6 +168,12 @@ services:
       VOICEBOX_TEXT_MAX: "500"
     depends_on:
       - voicevox
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://localhost:3921/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     networks:
       - openpbx
     profiles:
