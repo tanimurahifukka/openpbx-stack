@@ -1,5 +1,8 @@
 // worker.test.mjs — STT worker テスト (node:test)
 // 設計仕様: INBOX_DIR/*.meta.json を起点に whisper へ送信し RESULTS_DIR/<uniqueId>.json を書く
+//
+// テストは worker.mjs の export 順にグルーピングしている:
+//   parseMeta → buildOutput → atomicWriteJson → isProcessed → transcribeFile → processMeta
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -40,7 +43,7 @@ const GOOD_META = {
   receivedAt: '2026-05-21T10:10:45Z',
 };
 
-// ── Test 1: parseMeta ─────────────────────────────────────────────────────────
+// ── parseMeta ─────────────────────────────────────────────────────────────────
 
 test('parseMeta: 正常な JSON から全フィールドを抽出する', () => {
   const result = parseMeta(JSON.stringify(GOOD_META));
@@ -58,7 +61,43 @@ test('parseMeta: 不正な JSON は例外を投げる', () => {
   assert.throws(() => parseMeta('not-json'), /SyntaxError|JSON/i);
 });
 
-// ── Test 8: atomicWriteJson ───────────────────────────────────────────────────
+// ── buildOutput ───────────────────────────────────────────────────────────────
+
+test('buildOutput: status が error のとき error フィールドを含む', () => {
+  const now = new Date('2026-05-31T00:00:00Z');
+  const out = buildOutput({
+    meta: { uniqueId: 'u1', recordingFile: 'r.wav' },
+    transcript: '',
+    model: 'large-v3',
+    language: 'ja',
+    status: 'error',
+    error: 'boom',
+    elapsedMs: 5,
+    now,
+  });
+  assert.equal(out.status, 'error');
+  assert.equal(out.error, 'boom');
+  assert.equal(out.uniqueId, 'u1');
+  assert.equal(out.processedAt, now.toISOString());
+});
+
+test('buildOutput: status が ok のとき error フィールドを含まない', () => {
+  const now = new Date('2026-05-31T00:00:00Z');
+  const out = buildOutput({
+    meta: { uniqueId: 'u1', recordingFile: 'r.wav' },
+    transcript: 'hi',
+    model: 'large-v3',
+    language: 'ja',
+    status: 'ok',
+    elapsedMs: 5,
+    now,
+  });
+  assert.equal(out.status, 'ok');
+  assert.equal(out.transcript, 'hi');
+  assert.equal('error' in out, false, 'error フィールドは存在しないこと');
+});
+
+// ── atomicWriteJson ─────────────────────────────────────────────────────────────
 
 test('atomicWriteJson: パース可能な JSON を書き .tmp ファイルを残さない', () => {
   const dir = makeTmpDir();
@@ -74,7 +113,7 @@ test('atomicWriteJson: パース可能な JSON を書き .tmp ファイルを残
   assert.equal(parsed.num, 42);
 });
 
-// ── Test 5: isProcessed ──────────────────────────────────────────────────────
+// ── isProcessed ──────────────────────────────────────────────────────────────
 
 test('isProcessed: 結果ファイルが存在すれば true を返す', () => {
   const dir = makeTmpDir();
@@ -86,7 +125,7 @@ test('isProcessed: 結果ファイルが存在すれば true を返す', () => {
   assert.equal(isProcessed(dir, uid), true);
 });
 
-// ── Test 7: transcribeFile がモデル名を whisper に送る ────────────────────────
+// ── transcribeFile ───────────────────────────────────────────────────────────
 
 test('transcribeFile: WHISPER_MODEL の値を multipart フィールド model として送信する', async () => {
   const dir = makeTmpDir();
@@ -115,7 +154,30 @@ test('transcribeFile: WHISPER_MODEL の値を multipart フィールド model �
   assert.equal(modelValue, 'medium');
 });
 
-// ── Test 2: happy path ───────────────────────────────────────────────────────
+test('transcribeFile: whisper が非 2xx を返したら HTTP ステータス付きで例外を投げる', async () => {
+  const dir = makeTmpDir();
+  const wavPath = path.join(dir, 'test.wav');
+  fs.writeFileSync(wavPath, fakeLargeWav());
+
+  const fakeFetch = async () => ({
+    ok: false,
+    status: 503,
+    text: async () => 'service unavailable',
+  });
+
+  await assert.rejects(
+    () => transcribeFile({
+      wavPath,
+      whisperUrl: 'http://fake-whisper',
+      model: 'large-v3',
+      language: 'ja',
+      fetchImpl: fakeFetch,
+    }),
+    /whisper HTTP 503/,
+  );
+});
+
+// ── processMeta: happy path ───────────────────────────────────────────────────
 
 test('processMeta: happy path — ok ステータスで正しいフィールドを持つ結果を書く', async () => {
   const inboxDir = makeTmpDir();
@@ -167,7 +229,7 @@ test('processMeta: happy path — ok ステータスで正しいフィールド�
   assert.ok(typeof result.elapsedMs === 'number');
 });
 
-// ── Test 3: recordingFile が空 ────────────────────────────────────────────────
+// ── processMeta: recordingFile が空 ────────────────────────────────────────────
 
 test('processMeta: recordingFile が空なら status:no_recording を書き fetch を呼ばない', async () => {
   const inboxDir = makeTmpDir();
@@ -201,7 +263,41 @@ test('processMeta: recordingFile が空なら status:no_recording を書き fetc
   assert.equal(result.transcript, '');
 });
 
-// ── Test 4: WAV が存在しない → 結果を書かない ─────────────────────────────────
+// ── processMeta: WAV が極小(無音) ─────────────────────────────────────────────
+
+test('processMeta: WAV が極小(<1000B)なら status:empty を書き fetch を呼ばない', async () => {
+  const inboxDir = makeTmpDir();
+  const resultsDir = makeTmpDir();
+
+  const uid = 'uid-empty';
+  const meta = { ...GOOD_META, uniqueId: uid, recordingFile: `${uid}.wav` };
+  // 極小 WAV (500 bytes < 1000)
+  fs.writeFileSync(path.join(inboxDir, meta.recordingFile), Buffer.alloc(500, 0x00));
+  const metaPath = path.join(inboxDir, `${uid}.meta.json`);
+  fs.writeFileSync(metaPath, JSON.stringify(meta));
+
+  let fetchCalled = false;
+  const fakeFetch = async () => { fetchCalled = true; return { ok: true, json: async () => ({}) }; };
+
+  await processMeta({
+    metaPath,
+    inboxDir,
+    resultsDir,
+    whisperUrl: 'http://fake',
+    model: 'large-v3',
+    language: 'ja',
+    maxRetries: 3,
+    fetchImpl: fakeFetch,
+    now: () => new Date(),
+  });
+
+  assert.equal(fetchCalled, false, 'fetch は呼ばれないこと');
+  const result = JSON.parse(fs.readFileSync(path.join(resultsDir, `${uid}.json`), 'utf8'));
+  assert.equal(result.status, 'empty');
+  assert.equal(result.transcript, '');
+});
+
+// ── processMeta: WAV がディスクに存在しない ────────────────────────────────────
 
 test('processMeta: WAV がディスクに存在しなければ結果を書かない', async () => {
   const inboxDir = makeTmpDir();
@@ -229,7 +325,7 @@ test('processMeta: WAV がディスクに存在しなければ結果を書かな
   assert.equal(fs.existsSync(path.join(resultsDir, 'uid-nowav.json')), false, '結果ファイルが書かれていないこと');
 });
 
-// ── Test 5 (already processed): fetch を呼ばない ──────────────────────────────
+// ── processMeta: 既に処理済み ──────────────────────────────────────────────────
 
 test('processMeta: 結果ファイルが既に存在するなら fetch を呼ばない', async () => {
   const inboxDir = makeTmpDir();
@@ -262,7 +358,7 @@ test('processMeta: 結果ファイルが既に存在するなら fetch を呼ば
   assert.equal(fetchCalled, false, '既処理の場合 fetch を呼ばないこと');
 });
 
-// ── Test 6: エラー時の retry / MAX_RETRIES ────────────────────────────────────
+// ── processMeta: エラー時の retry / MAX_RETRIES ────────────────────────────────
 
 test('processMeta: fetch が失敗したとき caps 未満は .error.json を書き結果を書かない', async () => {
   const inboxDir = makeTmpDir();
@@ -304,7 +400,45 @@ test('processMeta: fetch が失敗したとき caps 未満は .error.json を書
   assert.equal(fs.existsSync(path.join(resultsDir, `${uid}.json`)), false);
 });
 
-// ── Fix 1: パストラバーサル防御 ─────────────────────────────────────────────────
+test('processMeta: MAX_RETRIES 到達で status:error の結果を書く', async () => {
+  const inboxDir = makeTmpDir();
+  const resultsDir = makeTmpDir();
+
+  const uid = 'uid-fail2';
+  const meta = { ...GOOD_META, uniqueId: uid, recordingFile: `${uid}.wav` };
+  const wavPath = path.join(inboxDir, meta.recordingFile);
+  fs.writeFileSync(wavPath, fakeLargeWav());
+  const metaPath = path.join(inboxDir, `${uid}.meta.json`);
+  fs.writeFileSync(metaPath, JSON.stringify(meta));
+
+  const fakeFetch = async () => { throw new Error('boom'); };
+  const maxRetries = 3;
+  const opts = {
+    metaPath,
+    inboxDir,
+    resultsDir,
+    whisperUrl: 'http://fake',
+    model: 'large-v3',
+    language: 'ja',
+    maxRetries,
+    fetchImpl: fakeFetch,
+    now: () => new Date(),
+  };
+
+  // maxRetries 回失敗させる
+  for (let i = 0; i < maxRetries; i++) {
+    await processMeta(opts);
+  }
+
+  const resultPath = path.join(resultsDir, `${uid}.json`);
+  assert.equal(fs.existsSync(resultPath), true, 'MAX_RETRIES 到達で結果ファイルが書かれること');
+  const result = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+  assert.equal(result.status, 'error');
+  assert.ok(result.error, 'error フィールドが存在すること');
+  assert.equal(result.uniqueId, uid);
+});
+
+// ── processMeta: パストラバーサル防御 ───────────────────────────────────────────
 
 test('processMeta: recordingFile に ../ が含まれる場合 fetch を呼ばず結果を書かない', async () => {
   const inboxDir = makeTmpDir();
@@ -332,6 +466,36 @@ test('processMeta: recordingFile に ../ が含まれる場合 fetch を呼ば�
 
   assert.equal(fetchCalled, false, 'fetch は呼ばれないこと');
   // resultsDir に何も書かれていないこと
+  const written = fs.readdirSync(resultsDir);
+  assert.equal(written.length, 0, 'resultsDir に何も書かれていないこと');
+});
+
+test('processMeta: recordingFile にバックスラッシュが含まれる場合 fetch を呼ばず結果を書かない', async () => {
+  const inboxDir = makeTmpDir();
+  const resultsDir = makeTmpDir();
+
+  const uid = 'uid-traversal-backslash';
+  // Windows 風セパレータでの脱出も弾くこと
+  const meta = { ...GOOD_META, uniqueId: uid, recordingFile: 'sub\\evil.wav' };
+  const metaPath = path.join(inboxDir, `${uid}.meta.json`);
+  fs.writeFileSync(metaPath, JSON.stringify(meta));
+
+  let fetchCalled = false;
+  const fakeFetch = async () => { fetchCalled = true; return { ok: true, json: async () => ({}) }; };
+
+  await processMeta({
+    metaPath,
+    inboxDir,
+    resultsDir,
+    whisperUrl: 'http://fake',
+    model: 'large-v3',
+    language: 'ja',
+    maxRetries: 3,
+    fetchImpl: fakeFetch,
+    now: () => new Date(),
+  });
+
+  assert.equal(fetchCalled, false, 'fetch は呼ばれないこと');
   const written = fs.readdirSync(resultsDir);
   assert.equal(written.length, 0, 'resultsDir に何も書かれていないこと');
 });
@@ -390,42 +554,4 @@ test('processMeta: uniqueId が ../x の場合も fetch を呼ばず結果を書
   assert.equal(fetchCalled, false, 'fetch は呼ばれないこと');
   const written = fs.readdirSync(resultsDir);
   assert.equal(written.length, 0, 'resultsDir に何も書かれていないこと');
-});
-
-test('processMeta: MAX_RETRIES 到達で status:error の結果を書く', async () => {
-  const inboxDir = makeTmpDir();
-  const resultsDir = makeTmpDir();
-
-  const uid = 'uid-fail2';
-  const meta = { ...GOOD_META, uniqueId: uid, recordingFile: `${uid}.wav` };
-  const wavPath = path.join(inboxDir, meta.recordingFile);
-  fs.writeFileSync(wavPath, fakeLargeWav());
-  const metaPath = path.join(inboxDir, `${uid}.meta.json`);
-  fs.writeFileSync(metaPath, JSON.stringify(meta));
-
-  const fakeFetch = async () => { throw new Error('boom'); };
-  const maxRetries = 3;
-  const opts = {
-    metaPath,
-    inboxDir,
-    resultsDir,
-    whisperUrl: 'http://fake',
-    model: 'large-v3',
-    language: 'ja',
-    maxRetries,
-    fetchImpl: fakeFetch,
-    now: () => new Date(),
-  };
-
-  // maxRetries 回失敗させる
-  for (let i = 0; i < maxRetries; i++) {
-    await processMeta(opts);
-  }
-
-  const resultPath = path.join(resultsDir, `${uid}.json`);
-  assert.equal(fs.existsSync(resultPath), true, 'MAX_RETRIES 到達で結果ファイルが書かれること');
-  const result = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
-  assert.equal(result.status, 'error');
-  assert.ok(result.error, 'error フィールドが存在すること');
-  assert.equal(result.uniqueId, uid);
 });

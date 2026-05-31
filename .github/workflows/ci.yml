@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  stt-tests:
+    name: STT worker tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # Dockerfile (stt/Dockerfile) の node:20 系に揃える
+          node-version: "20"
+      - name: Run STT worker tests
+        working-directory: stt
+        run: node --test
+
+  compose-validate:
+    name: docker compose config validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # config はマージ/変数展開のみで build context の存在は要求しない。
+      # デフォルト未設定の必須変数だけダミーを与えて警告を消す。
+      - name: Validate base compose
+        run: docker compose config -q
+        env:
+          AMI_SECRET: ci-dummy-secret
+          NEXT_SERVER_ACTIONS_ENCRYPTION_KEY: ci-dummy-key
+      - name: Validate compose with tts profile
+        run: docker compose --profile tts config -q
+        env:
+          AMI_SECRET: ci-dummy-secret
+          NEXT_SERVER_ACTIONS_ENCRYPTION_KEY: ci-dummy-key
