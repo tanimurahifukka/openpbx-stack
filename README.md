@@ -167,6 +167,47 @@ cron に登録する場合 (例: 毎日深夜 2 時、90 日保持):
 find data/recordings data/stt-results data/inbox -type f -mtime +90 -delete
 ```
 
+## 外線発信 (Twilio Elastic SIP トランク)
+
+SIP 電話アプリから外線番号へ発信するには、外線プロバイダの SIP トランクを接続します。ここでは Twilio Elastic SIP Trunking を例に手順を示します。内線同士の通話だけなら不要です。
+
+> **前提**: トランク管理 UI (`/trunks`) は OpenPBX 本体の機能です。`OPENPBX_REF` に該当機能を含む ref を指定して起動してください。
+
+> **重要 (現状の制約)**: このスタックの既存トランク生成は「単一の発信元番号 (`from_user`)」での発信までを想定しています。内線ごとに発信者番号を変える、TCP/TLS を強制する、といった運用には **OpenPBX 本体側の追加対応 (endpoint の `transport` 指定、outbound の `SetCallerID`) が必要**です。まずは単一番号で疎通を確認してください。
+
+### 1. Twilio コンソール
+
+1. **Elastic SIP Trunking → Trunks** で新規トランクを作成。
+2. **Termination** (発信: PBX → Twilio → 外線)
+   - Termination SIP URI を控える (例: `your-trunk.pstn.twilio.com`)。
+   - **Authentication**: Credential List を作成しユーザー名 / パスワードを設定 (固定 IP が無くても使え、IP 認証より手軽)。
+3. **発信元番号**: Twilio で購入した電話番号をトランクに割り当てる (発信者番号 = 購入番号)。
+4. **Origination** (着信を使う場合のみ: 外線 → Twilio → PBX)
+   - Origination URI に `sip:<このホストのグローバル IP>:5060` を設定。
+
+### 2. 管理画面 /trunks
+
+| 項目 | 値 |
+|------|-----|
+| host | `your-trunk.pstn.twilio.com` |
+| username / secret | Credential List のユーザー名 / パスワード |
+| from_user | Twilio で購入した発信元番号 (E.164、例 `+81…`) |
+| outboundPrefix | 外線発信の接頭番号 (例 `0`) |
+| registration | オフ (Twilio Termination は登録不要) |
+
+保存すると pjsip / dialplan 設定が生成され、Asterisk が自動リロードします。以後、SIP 電話アプリから `0` + 外線番号 でダイヤルすると外線発信できます。
+
+### 3. ネットワーク要件
+
+- **発信のみ (Termination)**: SIP シグナリングは Asterisk からの outbound 接続なので、**5060 の inbound 開放は不要**です。ただし音声 (RTP) は双方向のため NAT 越え (`external_media_address` / symmetric RTP) が機能している必要があります。片通話・無音になる場合は RTP ポート (10000-10020/udp) の到達性を確認してください。
+- **着信も使う (Origination)**: `BIND_ADDR` をグローバル IP にし、5060 (SIP) と 10000-10020/udp (RTP) を Twilio から到達可能にする必要があります。**Twilio の送信元 IP レンジのみ許可**するファイアウォール設定を強く推奨します (トールフラウド対策)。
+
+### 4. セキュリティ
+
+- トランク認証は Credential List (強固なパスワード) を使用する。
+- 着信を開ける場合は Twilio の IP レンジに絞り、不特定の SIP INVITE を受けない。
+- 不要な国際発信はダイヤルプランで制限する (トールフラウド対策)。
+
 ## ファイル構成
 
 ```
