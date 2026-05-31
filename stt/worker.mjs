@@ -25,6 +25,8 @@ const WHISPER_LANGUAGE = process.env.WHISPER_LANGUAGE   ?? 'ja';
 const POLL_INTERVAL      = (parseInt(process.env.POLL_INTERVAL_SEC ?? '10', 10) || 10) * 1000;
 const MAX_RETRIES        = parseInt(process.env.MAX_RETRIES ?? '3', 10) || 3;
 const WHISPER_TIMEOUT_MS = parseInt(process.env.WHISPER_TIMEOUT_MS ?? '120000', 10) || 120000;
+// healthcheck 用ハートビート出力先 (poll ループのたびに mtime を更新する)
+const HEARTBEAT_FILE     = process.env.HEARTBEAT_FILE ?? '/tmp/stt-heartbeat';
 
 // メタフィールドのパストラバーサル対策: 安全な ID 文字のみ許可
 const SAFE_ID = /^[A-Za-z0-9._-]+$/;
@@ -295,6 +297,8 @@ async function main() {
     } catch (e) {
       console.error('[stt] poll error:', e.message);
     }
+    // healthcheck 用: poll の成否によらずループが生存していれば mtime を更新する
+    try { fs.writeFileSync(HEARTBEAT_FILE, new Date().toISOString()); } catch { /* noop */ }
     await new Promise((r) => setTimeout(r, POLL_INTERVAL));
   }
 }
