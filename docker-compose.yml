@@ -12,6 +12,10 @@
 #   stt-worker — 録音 → whisper → 結果保存のブリッジ
 #   voicebox   — 文章から電話案内音声を作る (任意)
 #   voicevox   — 音声合成エンジン (任意, voicebox が使う)
+#
+# 外部イメージ (whisper / voicevox) は digest で固定 (再現性 / サプライチェーン対策)。
+# リソース上限 (mem_limit / cpus) は各サービスにデフォルト値あり。.env の
+# *_MEM_LIMIT / *_CPUS で上書きできる (例: WHISPER_MEM_LIMIT=4g WHISPER_CPUS=2)。
 
 services:
   # ---- 電話システム ----
@@ -20,12 +24,14 @@ services:
       context: ./openpbx/asterisk
     container_name: openpbx-asterisk
     restart: unless-stopped
+    mem_limit: ${ASTERISK_MEM_LIMIT:-1g}
+    cpus: ${ASTERISK_CPUS:-2}
     ports:
-      - "5060:5060/udp"
-      - "5060:5060/tcp"
-      - "10000-10020:10000-10020/udp"
-      - "8088:8088/tcp"
-      - "8089:8089/tcp"
+      - "${BIND_ADDR:-127.0.0.1}:5060:5060/udp"
+      - "${BIND_ADDR:-127.0.0.1}:5060:5060/tcp"
+      - "${BIND_ADDR:-127.0.0.1}:10000-10020:10000-10020/udp"
+      - "${BIND_ADDR:-127.0.0.1}:8088:8088/tcp"
+      - "${BIND_ADDR:-127.0.0.1}:8089:8089/tcp"
       - "127.0.0.1:5038:5038/tcp"
     volumes:
       - ./openpbx/asterisk/pjsip.conf:/etc/asterisk/pjsip.conf:ro
@@ -51,6 +57,12 @@ services:
       INBOX_DIR: /inbox
       AMI_SECRET: ${AMI_SECRET}
     command: ["/usr/local/bin/entrypoint.sh"]
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' > /dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
     networks:
       - openpbx
 
@@ -60,14 +72,17 @@ services:
       context: ./openpbx/apps/web
     container_name: openpbx-web
     restart: unless-stopped
+    mem_limit: ${WEB_MEM_LIMIT:-1g}
+    cpus: ${WEB_CPUS:-2}
     ports:
-      - "3000:3000"
+      - "${BIND_ADDR:-127.0.0.1}:3000:3000"
     volumes:
       - ./data/db:/app/data/db
       - ./data/inbox:/app/data/inbox:ro
       - ./data/recordings:/app/data/recordings:ro
       - ./data/asterisk-cdr:/app/data/asterisk-cdr:ro
       - ./data/outbox-v1:/app/data/outbox-v1
+      - ./data/stt-results:/app/data/stt-results:ro
       - ./openpbx/asterisk/sounds:/sounds
       - ./openpbx/asterisk/pjsip.d:/asterisk/pjsip.d
       - ./openpbx/asterisk/dialplan.d:/asterisk/dialplan.d
@@ -93,24 +108,41 @@ services:
       EVENT_INBOX_DIR: /app/data/inbox
       EVENT_OUTBOX_V1_DIR: /app/data/outbox-v1
       EVENT_RECORDINGS_DIR: /app/data/recordings
+      STT_RESULTS_DIR: /app/data/stt-results
       OPENPBX_INSTANCE_ID: ${OPENPBX_INSTANCE_ID:-pbx-01}
       OPENPBX_WORKSPACE_KEY: ${OPENPBX_WORKSPACE_KEY:-default}
       # VoiceBox 連携 (optional)
       VOICEBOX_URL: ${VOICEBOX_URL:-http://voicebox:3921}
       VOICEBOX_TOKEN: ${VOICEBOX_TOKEN:-}
     depends_on:
-      - asterisk
+      asterisk:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://localhost:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
     networks:
       - openpbx
 
   # ---- 文字起こし (STT) ----
   whisper:
-    image: fedirz/faster-whisper-server:latest-cpu
+    # digest pin (multi-arch OCI index)。更新時は `docker manifest inspect <ref>` で取得した digest に差し替える
+    image: fedirz/faster-whisper-server:latest-cpu@sha256:760e5e43d427dc6cfbbc4731934b908b7de9c7e6d5309c6a1f0c8c923a5b6030
     container_name: openpbx-whisper
     restart: unless-stopped
+    mem_limit: ${WHISPER_MEM_LIMIT:-6g}
+    cpus: ${WHISPER_CPUS:-4}
     environment:
-      WHISPER__MODEL: large-v3
+      WHISPER__MODEL: ${WHISPER_MODEL:-large-v3}
       WHISPER__DEVICE: cpu
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\" 2>/dev/null || python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\" 2>/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
     networks:
       - openpbx
 
@@ -119,19 +151,30 @@ services:
       context: ./stt
     container_name: openpbx-stt-worker
     restart: unless-stopped
+    init: true
+    mem_limit: ${STT_MEM_LIMIT:-1g}
+    cpus: ${STT_CPUS:-1}
     volumes:
-      - ./data/recordings:/recordings:ro
       - ./data/stt-results:/results
       - ./data/inbox:/inbox:ro
     environment:
       WHISPER_URL: http://whisper:8000
-      RECORDINGS_DIR: /recordings
       RESULTS_DIR: /results
       INBOX_DIR: /inbox
       POLL_INTERVAL_SEC: ${STT_POLL_INTERVAL:-10}
       WHISPER_LANGUAGE: ${STT_LANGUAGE:-ja}
+      WHISPER_MODEL: ${WHISPER_MODEL:-large-v3}
+      MAX_RETRIES: ${STT_MAX_RETRIES:-3}
+      HEARTBEAT_FILE: /tmp/stt-heartbeat
     depends_on:
       - whisper
+    healthcheck:
+      # worker が poll ループのたびに更新する mtime を見て生存判定する
+      test: ["CMD-SHELL", "node -e \"const fs=require('fs');const m=fs.statSync(process.env.HEARTBEAT_FILE).mtimeMs;process.exit(Date.now()-m<120000?0:1)\" || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
     networks:
       - openpbx
 
@@ -141,6 +184,8 @@ services:
       context: ./voicebox
     container_name: openpbx-voicebox
     restart: unless-stopped
+    mem_limit: ${VOICEBOX_MEM_LIMIT:-512m}
+    cpus: ${VOICEBOX_CPUS:-1}
     environment:
       VOICEBOX_BIND: 0.0.0.0
       VOICEBOX_PORT: "3921"
@@ -151,15 +196,24 @@ services:
       VOICEBOX_TEXT_MAX: "500"
     depends_on:
       - voicevox
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://localhost:3921/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     networks:
       - openpbx
     profiles:
       - tts
 
   voicevox:
-    image: voicevox/voicevox_engine:cpu-latest
+    # digest pin (multi-arch OCI index)。更新時は `docker manifest inspect <ref>` で取得した digest に差し替える
+    image: voicevox/voicevox_engine:cpu-latest@sha256:eb8c7f46a7d01217d1ff2b6f018261faedeceded3cc756b4fbbf371791ad6c90
     container_name: openpbx-voicevox
     restart: unless-stopped
+    mem_limit: ${VOICEVOX_MEM_LIMIT:-4g}
+    cpus: ${VOICEVOX_CPUS:-2}
     networks:
       - openpbx
     profiles:
